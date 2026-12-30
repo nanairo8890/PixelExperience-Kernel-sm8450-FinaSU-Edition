@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nanairo8890 <301115931+nanairo8890@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 22:02:28 -0300
+Subject: [PATCH 24/29] BTF: keep the address-taken functions with Clang CFI
+
+---
+ scripts/link-vmlinux.sh | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/scripts/link-vmlinux.sh b/scripts/link-vmlinux.sh
+index 62d3f6653cdb..8c0f74dd5851 100755
+--- a/scripts/link-vmlinux.sh
++++ b/scripts/link-vmlinux.sh
+@@ -233,6 +233,12 @@ gen_btf()
+ 
+ 	vmlinux_link ${1}
+ 
++	# with CFI every address-taken function also has a .cfi_jt symbol, which pahole
++	# takes for a second address and drops the function from the BTF as ambiguous
++	if [ -n "${CONFIG_CFI_CLANG}" ]; then
++		${OBJCOPY} --wildcard --strip-symbol='*.cfi_jt' ${1}
++	fi
++
+ 	info "BTF" ${2}
+ 	LLVM_OBJCOPY="${OBJCOPY}" ${PAHOLE} -J ${PAHOLE_FLAGS} ${1}
+ 
+-- 
+2.56.0
+

@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nanairo8890 <301115931+nanairo8890@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:06:05 -0300
+Subject: [PATCH 07/29] kallsyms: hide FinaSU's new and remaining driver
+ symbols
+
+---
+ kernel/kallsyms.c | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/kallsyms.c b/kernel/kallsyms.c
+index 19bbb36adcca..3825130035ec 100644
+--- a/kernel/kallsyms.c
++++ b/kernel/kallsyms.c
+@@ -849,7 +849,27 @@ static int s_show(struct seq_file *m, void *p)
+ 			susfs_starts_with(iter->name, "my_setprocattr") ||
+ 			susfs_starts_with(iter->name, "my_actor") ||
+ 			susfs_starts_with(iter->name, "get_pkg_from_apk_path") ||
+-			susfs_starts_with(iter->name, "is_ksud"))
++			susfs_starts_with(iter->name, "is_ksud") ||
++			susfs_starts_with(iter->name, "vivo_module_filter") ||
++			susfs_starts_with(iter->name, "__param_vivo_module_filter") ||
++			susfs_starts_with(iter->name, "__param_str_vivo_module_filter") ||
++			susfs_starts_with(iter->name, "__param_string_vivo_module_filter") ||
++			susfs_starts_with(iter->name, "filter_init_module") ||
++			susfs_starts_with(iter->name, "filter_finit_module") ||
++			susfs_starts_with(iter->name, "filter_installed") ||
++			susfs_starts_with(iter->name, "orig_init_module") ||
++			susfs_starts_with(iter->name, "orig_finit_module") ||
++			susfs_starts_with(iter->name, "module_name_matches") ||
++			susfs_starts_with(iter->name, "name_in_filter") ||
++			susfs_starts_with(iter->name, "get_try_umount") ||
++			susfs_starts_with(iter->name, "add_try_umount") ||
++			susfs_starts_with(iter->name, "do_stop_input_hook") ||
++			susfs_starts_with(iter->name, "read_proxy") ||
++			susfs_starts_with(iter->name, "read_iter_proxy") ||
++			susfs_starts_with(iter->name, "reader_read") ||
++			susfs_starts_with(iter->name, "release_perm_data") ||
++			susfs_starts_with(iter->name, "__param_preinit") ||
++			susfs_starts_with(iter->name, "__param_str_preinit"))
+ 		{
+ 			return 0;
+ 		}
+-- 
+2.56.0
+

@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nanairo8890 <301115931+nanairo8890@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:06:06 -0300
+Subject: [PATCH 11/29] SELinux Hide on by default, hide ROM ADB-root types
+ from apps
+
+---
+ fs/Makefile                     |  2 +-
+ fs/susfs_selinux_hide_default.c | 98 +++++++++++++++++++++++++++++++++
+ security/selinux/ss/services.c  | 30 ++++++++++
+ 3 files changed, 129 insertions(+), 1 deletion(-)
+ create mode 100644 fs/susfs_selinux_hide_default.c
+
+diff --git a/fs/Makefile b/fs/Makefile
+index bbee6886808d..611740124630 100644
+--- a/fs/Makefile
++++ b/fs/Makefile
+@@ -18,7 +18,7 @@ obj-y :=	open.o read_write.o file_table.o super.o \
+ 		fs_types.o fs_context.o fs_parser.o fsopen.o init.o \
+ 		kernel_read_file.o remap_range.o
+ 
+-obj-$(CONFIG_KSU_SUSFS) += susfs.o
++obj-$(CONFIG_KSU_SUSFS) += susfs.o susfs_selinux_hide_default.o
+ 
+ ifeq ($(CONFIG_BLOCK),y)
+ obj-y +=	buffer.o block_dev.o direct-io.o mpage.o
+diff --git a/fs/susfs_selinux_hide_default.c b/fs/susfs_selinux_hide_default.c
+new file mode 100644
+index 000000000000..f9398ce3203d
+--- /dev/null
++++ b/fs/susfs_selinux_hide_default.c
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Equinox FinaSU Edition: arranca con "SELinux Hide" activo y oculta a las apps
++ * los tipos de ADB root de la ROM.
++ *
++ * 1) SELinux Hide: FinaSU solo lo enciende si hay una configuracion guardada con
++ *    ksud. Sin ella, el kernel descarta la copia de la politica SELinux original al
++ *    terminar el arranque y despues ya no puede encenderlo ("no backup sepolicy
++ *    available"), asi que una app puede comprobar que existen los contextos ksu.
++ *    Llamamos a la API de funciones de FinaSU (ksu_set_feature) poco despues del
++ *    arranque; un selinux_hide=0 guardado por el usuario se respeta (ksud lo apaga).
++ *
++ * 2) adbroot: la ROM (MistOS) define los tipos "adbroot"/"adbroot_exec". Una app
++ *    puede confirmar que existen escribiendo su contexto en selinuxfs, y detectores
++ *    como Duck Detector lo marcan como "privilegios de ADB root". Los registramos en
++ *    la lista de tipos ocultos de SUSFS (igual que se hace con ksu), de modo que las
++ *    consultas de una app ya no los confirmen. No cambia la politica real: el ADB
++ *    root de la ROM sigue funcionando.
++ *
++ * Nada de esto toca el codigo oficial de FinaSU.
++ */
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/printk.h>
++#include <linux/workqueue.h>
++#include <linux/jiffies.h>
++#include <linux/types.h>
++
++#define SUSFS_FEATURE_SELINUX_HIDE	4	/* KSU_FEATURE_SELINUX_HIDE, KernelSU/uapi/feature.h */
++#define SUSFS_HIDE_TRIES		30	/* 1 intento por segundo */
++
++extern int ksu_set_feature(u32 feature_id, u64 value);
++extern int susfs_register_existing_sus_type(const char *type_name);
++
++/* Tipos de la ROM que delatan "ADB root"; se ocultan a las apps si existen. */
++static const char * const susfs_rom_sus_types[] = {
++	"adbroot",
++	"adbroot_exec",
++};
++
++static void susfs_selinux_hide_default_fn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(susfs_selinux_hide_default_work, susfs_selinux_hide_default_fn);
++static int susfs_hide_tries;
++static bool susfs_hide_done;
++static bool susfs_rom_types_done;
++
++static bool susfs_register_rom_types(void)
++{
++	bool all = true;
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(susfs_rom_sus_types); i++) {
++		ret = susfs_register_existing_sus_type(susfs_rom_sus_types[i]);
++		if (ret == -ENOENT) {
++			/* tipo ausente en esta ROM: nada que ocultar, no es error */
++			pr_info("susfs: rom type '%s' not in policy, skip\n",
++				susfs_rom_sus_types[i]);
++		} else if (ret) {
++			all = false; /* reintentar luego */
++		} else {
++			pr_info("susfs: rom type '%s' hidden from apps\n",
++				susfs_rom_sus_types[i]);
++		}
++	}
++	return all;
++}
++
++static void susfs_selinux_hide_default_fn(struct work_struct *work)
++{
++	if (!susfs_hide_done) {
++		int ret = ksu_set_feature(SUSFS_FEATURE_SELINUX_HIDE, 1);
++
++		if (!ret) {
++			susfs_hide_done = true;
++			pr_info("susfs: selinux_hide enabled by default\n");
++		} else if (ret != -EAGAIN) {
++			/* el usuario o un modulo lo gestionan; no insistir en el hide */
++			susfs_hide_done = true;
++			pr_info("susfs: selinux_hide default not applied (%d)\n", ret);
++		}
++	}
++
++	if (!susfs_rom_types_done)
++		susfs_rom_types_done = susfs_register_rom_types();
++
++	if ((susfs_hide_done && susfs_rom_types_done) ||
++	    ++susfs_hide_tries >= SUSFS_HIDE_TRIES)
++		return;
++
++	schedule_delayed_work(&susfs_selinux_hide_default_work, HZ);
++}
++
++static int __init susfs_selinux_hide_default_init(void)
++{
++	schedule_delayed_work(&susfs_selinux_hide_default_work, HZ);
++	return 0;
++}
++late_initcall(susfs_selinux_hide_default_init);
+diff --git a/security/selinux/ss/services.c b/security/selinux/ss/services.c
+index 7ce36cc0241e..b2c855a3a086 100644
+--- a/security/selinux/ss/services.c
++++ b/security/selinux/ss/services.c
+@@ -72,6 +72,7 @@
+ extern bool susfs_is_current_ksu_domain(void);
+ extern bool susfs_is_sus_type_rcu(u32 sid);
+ extern void susfs_spoof_avd_allowed_rcu(u32 s_type, u32 t_type, u32 c_type, u32 *avd_allowed);
++extern int susfs_add_sus_type(const char *secctx, u32 type_value);
+ extern struct selinux_state selinux_state;
+ #endif // #ifdef CONFIG_KSU_SUSFS
+ 
+@@ -4217,6 +4218,35 @@ int susfs_security_context_str_to_sid(struct selinux_state *state,
+ 				       sid, gfp);
+ }
+ 
++/*
++ * Equinox FinaSU Edition: register a type that already exists in the live policy
++ * (for example the ROM's "adbroot") in the SUSFS sus-type list, so that an app's
++ * selinuxfs context queries can no longer confirm the type is present. This only
++ * resolves the type value and hands it to susfs_add_sus_type(); enforcement of the
++ * real policy is unchanged, so ADB root keeps working. Returns 0 on success,
++ * -ENOENT if the type is not in the current policy.
++ */
++int susfs_register_existing_sus_type(const char *type_name)
++{
++	struct selinux_policy *policy;
++	struct type_datum *typdatum;
++	u32 value = 0;
++
++	rcu_read_lock();
++	policy = rcu_dereference(selinux_state.policy);
++	if (policy) {
++		typdatum = symtab_search(&policy->policydb.p_types, type_name);
++		if (typdatum && !typdatum->attribute)
++			value = typdatum->value;
++	}
++	rcu_read_unlock();
++
++	if (!value)
++		return -ENOENT;
++	/* susfs_add_sus_type may sleep (kzalloc/mutex); we are outside the rcu lock */
++	return susfs_add_sus_type(type_name, value);
++}
++
+ void susfs_security_compute_av_user(struct selinux_state *state,
+ 			      u32 ssid,
+ 			      u32 tsid,
+-- 
+2.56.0
+

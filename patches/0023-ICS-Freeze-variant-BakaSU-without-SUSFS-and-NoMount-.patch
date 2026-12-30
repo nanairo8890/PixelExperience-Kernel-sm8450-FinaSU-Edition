@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nanairo8890 <301115931+nanairo8890@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 21:41:02 -0300
+Subject: [PATCH 23/29] ICS Freeze variant: BakaSU without SUSFS and NoMount,
+ with BTF (test build)
+
+---
+ scripts/nanairo/configs/rom-ics.config | 7 +++++++
+ scripts/pahole-flags.sh                | 5 +++++
+ 2 files changed, 12 insertions(+)
+ create mode 100644 scripts/nanairo/configs/rom-ics.config
+
+diff --git a/scripts/nanairo/configs/rom-ics.config b/scripts/nanairo/configs/rom-ics.config
+new file mode 100644
+index 000000000000..180af9fe1b32
+--- /dev/null
++++ b/scripts/nanairo/configs/rom-ics.config
+@@ -0,0 +1,7 @@
++# ICS Freeze variant, on top of rom-bakasu and rom-extras.
++# Kasumi (Kagami) refuses to load on a kernel with SUSFS or NoMount built in; Big Brother needs BTF.
++# CONFIG_KSU_SUSFS is not set
++CONFIG_KSU_TRACEPOINT_HOOK=y
++# CONFIG_NOMOUNT is not set
++CONFIG_DEBUG_INFO_BTF=y
++CONFIG_LOCALVERSION="-Nanairo-ICSFreeze"
+diff --git a/scripts/pahole-flags.sh b/scripts/pahole-flags.sh
+index 8c82173e42e5..17429a849d1e 100755
+--- a/scripts/pahole-flags.sh
++++ b/scripts/pahole-flags.sh
+@@ -18,4 +18,9 @@ if [ "${pahole_ver}" -ge "124" ]; then
+ 	extra_paholeopt="${extra_paholeopt} --skip_encoding_btf_enum64"
+ fi
+ 
++if [ "${pahole_ver}" -ge "126" ]; then
++	# this kernel's BTF parser stops at DATASEC: no float, decl_tag, type_tag or enum64
++	extra_paholeopt="${extra_paholeopt} --btf_features=encode_force,var,optimized_func,consistent_func"
++fi
++
+ echo ${extra_paholeopt}
+-- 
+2.56.0
+
