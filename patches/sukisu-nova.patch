@@ -11181,10 +11181,10 @@ index 000000000000..fceefcd9577f
 +#endif
 diff --git a/KernelSU/kernel/hook/setuid_hook.c b/KernelSU/kernel/hook/setuid_hook.c
 new file mode 100644
-index 000000000000..8e5151fa6f62
+index 000000000000..0bf87493e9be
 --- /dev/null
 +++ b/KernelSU/kernel/hook/setuid_hook.c
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,133 @@
 +#include <linux/compiler.h>
 +#include <linux/version.h>
 +#include <linux/slab.h>
@@ -11226,11 +11226,12 @@ index 000000000000..8e5151fa6f62
 +#define SUSFS_SETUID_EXTRA_WORK BIT(0)
 +#define SUSFS_SETUID_SKIP_UMOUNT BIT(1)
 +
-+static unsigned int ksu_susfs_setresuid_marks(uid_t new_uid)
++static unsigned int ksu_susfs_setresuid_marks(uid_t old_uid, uid_t new_uid)
 +{
 +    bool next;
 +
-+    if (current_uid().val != 0)
++    // This runs after the syscall, so current already has the new uid
++    if (old_uid != 0)
 +        return 0;
 +
 +    if (susfs_is_sid_equal(current_cred(), susfs_zygote_sid))
@@ -11287,7 +11288,7 @@ index 000000000000..8e5151fa6f62
 +
 +#ifdef CONFIG_KSU_SUSFS
 +    {
-+        unsigned int marks = ksu_susfs_setresuid_marks(new_uid);
++        unsigned int marks = ksu_susfs_setresuid_marks(old_uid, new_uid);
 +
 +        // Handle kernel umount
 +        if (!(marks & SUSFS_SETUID_SKIP_UMOUNT))
