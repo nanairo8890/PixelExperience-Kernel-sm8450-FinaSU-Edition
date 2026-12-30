@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nanairo8890 <301115931+nanairo8890@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:15:00 -0300
+Subject: [PATCH 15/27] Kernel release 5.10.236-Nanairo-FinaSUPlus
+
+---
+ scripts/nanairo/configs/rom-finasu.config | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/scripts/nanairo/configs/rom-finasu.config b/scripts/nanairo/configs/rom-finasu.config
+index 09c80e8ace2c..54ab4a74b371 100644
+--- a/scripts/nanairo/configs/rom-finasu.config
++++ b/scripts/nanairo/configs/rom-finasu.config
+@@ -17,5 +17,5 @@ CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+ CONFIG_NOMOUNT=y
+ CONFIG_SYSVIPC=y
+-CONFIG_LOCALVERSION="-Nanairo-FinaSU"
++CONFIG_LOCALVERSION="-Nanairo-FinaSUPlus"
+ # CONFIG_LOCALVERSION_AUTO is not set
+-- 
+2.56.0
+
