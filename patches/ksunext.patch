@@ -1,12 +1,12 @@
 diff --git a/.gitmodules b/.gitmodules
 new file mode 100644
-index 000000000000..80e1a9229434
+index 000000000000..a3108a94673a
 --- /dev/null
 +++ b/.gitmodules
 @@ -0,0 +1,3 @@
 +[submodule "KernelSU"]
 +	path = KernelSU
-+	url = https://github.com/KernelSU-Next/KernelSU-Next.git
++	url = https://github.com/LyraVoid/FinaSU.git
 diff --git a/KernelSU b/KernelSU
 new file mode 160000
 index 000000000000..4c706b593866
@@ -98,33 +98,6 @@ index 576228037718..2da491f39e31 100644
 +
 +obj-$(CONFIG_KSU) += kernelsu/
 +obj-$(CONFIG_REKERNEL) += rekernel/
-diff --git a/drivers/input/input.c b/drivers/input/input.c
-index 9190aa18263e..881b21f079a2 100644
---- a/drivers/input/input.c
-+++ b/drivers/input/input.c
-@@ -375,11 +375,22 @@ static int input_get_disposition(struct input_dev *dev,
- 	return disposition;
- }
- 
-+#ifdef CONFIG_KSU_SUSFS
-+extern struct static_key_false ksu_is_input_hook_enabled;
-+extern __attribute__((cold)) int ksu_handle_input_handle_event(
-+			unsigned int *type, unsigned int *code, int *value);
-+#endif
-+
- static void input_handle_event(struct input_dev *dev,
- 			       unsigned int type, unsigned int code, int value)
- {
- 	int disposition = input_get_disposition(dev, type, code, &value);
- 
-+#ifdef CONFIG_KSU_SUSFS
-+	if (static_branch_unlikely(&ksu_is_input_hook_enabled))
-+		ksu_handle_input_handle_event(&type, &code, &value);
-+#endif
-+
- 	if (disposition != INPUT_IGNORE_EVENT && type != EV_SYN)
- 		add_input_randomness(type, code, value);
- 
 diff --git a/drivers/kernelsu b/drivers/kernelsu
 new file mode 120000
 index 000000000000..9e51d0d62734
@@ -1729,7 +1702,7 @@ index cd17d0e50f2a..6c9bff624f83 100644
  
  cifs-y := trace.o cifsfs.o cifssmb.o cifs_debug.o connect.o dir.o file.o \
 diff --git a/fs/exec.c b/fs/exec.c
-index 4cbc211e9049..fff2536fc843 100644
+index 4cbc211e9049..be9653fdc671 100644
 --- a/fs/exec.c
 +++ b/fs/exec.c
 @@ -64,6 +64,9 @@
@@ -1742,96 +1715,14 @@ index 4cbc211e9049..fff2536fc843 100644
  
  #include <linux/uaccess.h>
  #include <asm/mmu_context.h>
-@@ -1871,6 +1874,23 @@ static int bprm_execve(struct linux_binprm *bprm,
- 	return retval;
- }
- 
-+#ifdef CONFIG_KSU_SUSFS
-+extern struct static_key_true ksu_su_compat_enabled;
-+extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;
-+extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
-+			void *envp, int *flags);
-+extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
-+				void *envp, int *flags);
-+extern int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr, void *argv,
-+				void *envp, int *flags, int *retval);
-+#ifndef KSU_NO_PREINIT
-+extern int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *argv_user);
-+extern int ksu_preinit_handle_post_execveat(int *fd, struct filename **filename_ptr,
-+				void *argv_user, void *envp_user,
-+				int *flags, int *retval, int *preinit_fd);
-+#endif // #ifndef KSU_NO_PREINIT
-+#endif // #ifdef CONFIG_KSU_SUSFS
-+
- static int do_execveat_common(int fd, struct filename *filename,
- 			      struct user_arg_ptr argv,
- 			      struct user_arg_ptr envp,
-@@ -1878,10 +1898,42 @@ static int do_execveat_common(int fd, struct filename *filename,
- {
- 	struct linux_binprm *bprm;
- 	int retval;
-+#ifdef CONFIG_KSU_SUSFS
-+	bool is_su_session = false;
-+#ifndef KSU_NO_PREINIT
-+	bool is_ksu_preinit_session = false;
-+	int preinit_fd = 0;
-+#endif // #ifndef KSU_NO_PREINIT
-+#endif // #ifdef CONFIG_KSU_SUSFS
- 
+@@ -1882,6 +1885,7 @@ static int do_execveat_common(int fd, struct filename *filename,
  	if (IS_ERR(filename))
  		return PTR_ERR(filename);
  
-+#ifdef CONFIG_KSU_SUSFS
-+	if (likely(susfs_is_current_proc_no_su()))
-+		goto orig_flow;
-+
-+	if (static_branch_likely(&ksu_su_compat_enabled)) {
-+		if (static_branch_unlikely(&susfs_is_sdcard_android_data_not_decrypted)) {
-+			is_su_session = !ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
-+		} else {
-+			is_su_session = !ksu_handle_execveat_sucompat(&fd, &filename, &argv, &envp, &flags);
-+		}
-+	}
-+
-+#ifndef KSU_NO_PREINIT
-+	if (unlikely(current->pid == 1) && !is_su_session) {
-+		if (fd == AT_FDCWD || !(flags & AT_EMPTY_PATH)) {
-+			preinit_fd = ksu_setup_preinit_file(&filename, &argv);
-+			if (preinit_fd > 0)
-+				is_ksu_preinit_session = true;
-+		}
-+	}
-+#endif // #ifndef KSU_NO_PREINIT
-+
-+orig_flow:
-+#endif
 +
  	/*
  	 * We move the actual failure in case of RLIMIT_NPROC excess from
  	 * set*uid() to execve() because too many poorly written programs
-@@ -1948,6 +2000,22 @@ static int do_execveat_common(int fd, struct filename *filename,
- 	}
- 
- 	retval = bprm_execve(bprm, fd, filename, flags);
-+#ifdef CONFIG_KSU_SUSFS
-+	if (unlikely(is_su_session)) {
-+		(void)ksu_handle_post_execveat_sucompat(&fd, &filename, &argv, &envp, &flags, &retval);
-+	}
-+
-+#ifndef KSU_NO_PREINIT
-+	if (unlikely(is_ksu_preinit_session)) {
-+		if (ksu_preinit_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval, &preinit_fd)) {
-+			free_bprm(bprm);
-+			is_ksu_preinit_session = false;
-+			goto orig_flow;
-+		}
-+		goto out_free;
-+	}
-+#endif // #ifndef KSU_NO_PREINIT
-+#endif // #ifdef CONFIG_KSU_SUSFS
- out_free:
- 	free_bprm(bprm);
- 
 diff --git a/fs/namei.c b/fs/namei.c
 index 177914858150..9de001d35d9a 100644
 --- a/fs/namei.c
@@ -6937,7 +6828,7 @@ index 765b50aeadd2..1bd60bf219c3 100644
  			   inode_mark->wd, inode->i_ino, inode->i_sb->s_dev,
  			   inotify_mark_user_mask(mark));
 diff --git a/fs/open.c b/fs/open.c
-index ee284a93010d..ee125ea58163 100644
+index ee284a93010d..2fda69e937c7 100644
 --- a/fs/open.c
 +++ b/fs/open.c
 @@ -32,6 +32,9 @@
@@ -6950,20 +6841,7 @@ index ee284a93010d..ee125ea58163 100644
  
  #include "internal.h"
  #include <trace/hooks/syscall_check.h>
-@@ -395,6 +398,12 @@ static const struct cred *access_override_creds(void)
- 	return old_cred;
- }
- 
-+#ifdef CONFIG_KSU_SUSFS
-+extern struct static_key_true ksu_su_compat_enabled;
-+extern bool __ksu_is_allow_uid_for_current(uid_t uid);
-+extern int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);
-+#endif
-+
- static long do_faccessat(int dfd, const char __user *filename, int mode, int flags)
- {
- 	struct path path;
-@@ -402,6 +411,9 @@ static long do_faccessat(int dfd, const char __user *filename, int mode, int fla
+@@ -402,6 +405,9 @@ static long do_faccessat(int dfd, const char __user *filename, int mode, int fla
  	int res;
  	unsigned int lookup_flags = LOOKUP_FOLLOW;
  	const struct cred *old_cred = NULL;
@@ -6973,22 +6851,13 @@ index ee284a93010d..ee125ea58163 100644
  
  	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
  		return -EINVAL;
-@@ -421,7 +433,23 @@ static long do_faccessat(int dfd, const char __user *filename, int mode, int fla
+@@ -421,7 +427,14 @@ static long do_faccessat(int dfd, const char __user *filename, int mode, int fla
  	}
  
  retry:
 +#ifdef CONFIG_KSU_SUSFS
 +	fname = getname_flags(filename, lookup_flags, NULL);
 +
-+	if (likely(susfs_is_current_proc_no_su()))
-+		goto orig_flow;
-+
-+	if (static_branch_likely(&ksu_su_compat_enabled)) {
-+		if (unlikely(__ksu_is_allow_uid_for_current(current_uid().val)))
-+			ksu_handle_faccessat(&dfd, &fname, &mode, NULL);
-+	}
-+
-+orig_flow:
 +	res = filename_lookup(dfd, fname, lookup_flags, &path, NULL);
 +	// no putname(fname) here as filename_lookup() has it done for us already;
 +#else
@@ -7532,29 +7401,6 @@ index eafb75755fa3..34b4a4cb3fff 100644
  	return mounts_open_common(inode, file, show_vfsstat);
  }
  
-diff --git a/fs/read_write.c b/fs/read_write.c
-index 729c02a917ed..1b07e2ca5272 100644
---- a/fs/read_write.c
-+++ b/fs/read_write.c
-@@ -639,8 +639,18 @@ ssize_t ksys_read(unsigned int fd, char __user *buf, size_t count)
- 	return ret;
- }
- 
-+#ifdef CONFIG_KSU_SUSFS
-+extern struct static_key_false ksu_is_init_rc_hook_enabled;
-+extern __attribute__((cold)) void ksu_handle_sys_read(unsigned int fd);
-+#endif
-+
- SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)
- {
-+#ifdef CONFIG_KSU_SUSFS
-+	if (static_branch_unlikely(&ksu_is_init_rc_hook_enabled))
-+		ksu_handle_sys_read(fd);
-+#endif
-+
- 	return ksys_read(fd, buf, count);
- }
- 
 diff --git a/fs/readdir.c b/fs/readdir.c
 index 09e8ed7d4161..9403772d185d 100644
 --- a/fs/readdir.c
@@ -7822,7 +7668,7 @@ index 09e8ed7d4161..9403772d185d 100644
  	if (error >= 0)
  		error = buf.error;
 diff --git a/fs/stat.c b/fs/stat.c
-index c6a2e10983f8..5abab19af14b 100644
+index c6a2e10983f8..90637d4d53a8 100644
 --- a/fs/stat.c
 +++ b/fs/stat.c
 @@ -17,6 +17,9 @@
@@ -7835,17 +7681,10 @@ index c6a2e10983f8..5abab19af14b 100644
  
  #include <linux/uaccess.h>
  #include <asm/unistd.h>
-@@ -24,6 +27,18 @@
+@@ -24,6 +27,11 @@
  #include "internal.h"
  #include "mount.h"
  
-+#ifdef CONFIG_KSU_SUSFS
-+extern struct static_key_false ksu_is_init_rc_hook_enabled;
-+extern void ksu_handle_vfs_fstat(int fd, loff_t *kstat_size_ptr);
-+extern struct static_key_true ksu_su_compat_enabled;
-+extern bool __ksu_is_allow_uid_for_current(uid_t uid);
-+extern int ksu_handle_stat(int *dfd, struct filename **filename, int *flags);
-+#endif // #ifdef CONFIG_KSU_SUSFS
 +#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 +extern bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse);
 +extern void susfs_sus_kstat_spoof_generic_fillattr(struct inode *inode, struct kstat *stat, u32 result_mask);
@@ -7854,7 +7693,7 @@ index c6a2e10983f8..5abab19af14b 100644
  /**
   * generic_fillattr - Fill in the basic attributes from the inode struct
   * @inode: Inode to use as the source
-@@ -91,9 +106,51 @@ int vfs_getattr_nosec(const struct path *path, struct kstat *stat,
+@@ -91,9 +99,51 @@ int vfs_getattr_nosec(const struct path *path, struct kstat *stat,
  	stat->attributes_mask |= (STATX_ATTR_AUTOMOUNT |
  				  STATX_ATTR_DAX);
  
@@ -7906,18 +7745,7 @@ index c6a2e10983f8..5abab19af14b 100644
  
  	generic_fillattr(inode, stat);
  	return 0;
-@@ -152,6 +209,10 @@ int vfs_fstat(int fd, struct kstat *stat)
- 	if (!f.file)
- 		return -EBADF;
- 	error = vfs_getattr(&f.file->f_path, stat, STATX_BASIC_STATS, 0);
-+#ifdef CONFIG_KSU_SUSFS
-+	if (static_branch_unlikely(&ksu_is_init_rc_hook_enabled))
-+		ksu_handle_vfs_fstat(fd, &stat->size);
-+#endif // #ifdef CONFIG_KSU_SUSFS
- 	fdput(f);
- 	return error;
- }
-@@ -177,6 +238,9 @@ static int vfs_statx(int dfd, const char __user *filename, int flags,
+@@ -177,6 +227,9 @@ static int vfs_statx(int dfd, const char __user *filename, int flags,
  	struct path path;
  	unsigned lookup_flags = 0;
  	int error;
@@ -7927,22 +7755,13 @@ index c6a2e10983f8..5abab19af14b 100644
  
  	if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH |
  		      AT_STATX_SYNC_TYPE))
-@@ -190,12 +254,37 @@ static int vfs_statx(int dfd, const char __user *filename, int flags,
+@@ -190,12 +243,28 @@ static int vfs_statx(int dfd, const char __user *filename, int flags,
  		lookup_flags |= LOOKUP_EMPTY;
  
  retry:
 +#ifdef CONFIG_KSU_SUSFS
 +	fname = getname_flags(filename, lookup_flags, NULL);
 +
-+	if (likely(susfs_is_current_proc_no_su()))
-+		goto orig_flow;
-+
-+	if (static_branch_likely(&ksu_su_compat_enabled)) {
-+		if (unlikely(__ksu_is_allow_uid_for_current(current_uid().val)))
-+			ksu_handle_stat(&dfd, &fname, &flags);
-+	}
-+
-+orig_flow:
 +	error = filename_lookup(dfd, fname, lookup_flags, &path, NULL);
 +	// no putname(fname) here as filename_lookup() has it done for us already;
 +#else
@@ -8124,10 +7943,10 @@ index 27b3da60add1..d6ba9c50f7ea 100644
  	 * Always return at least 1 from get_anon_bdev.
 diff --git a/fs/susfs.c b/fs/susfs.c
 new file mode 100644
-index 000000000000..913792c7aa07
+index 000000000000..cbbd7612b7ce
 --- /dev/null
 +++ b/fs/susfs.c
-@@ -0,0 +1,2573 @@
+@@ -0,0 +1,2563 @@
 +#include <linux/version.h>
 +#include <linux/cred.h>
 +#include <linux/fs.h>
@@ -8531,16 +8350,6 @@ index 000000000000..913792c7aa07
 +		return true;
 +	}
 +
-+	return false;
-+}
-+
-+/*
-+ * FinaSU v2.2.0 path hiding (KernelSU/kernel/feature/path_hide.c) calls this for a
-+ * directory entry whose inode is not cached. The SUS_PATH flag lives in the cached
-+ * inode, so such an entry is never hidden, same as the filldir hooks in fs/readdir.c.
-+ */
-+bool susfs_is_fuse_dirent_sus_path(struct super_block *sb, u64 ino)
-+{
 +	return false;
 +}
 +
@@ -10703,10 +10512,10 @@ index 000000000000..913792c7aa07
 +
 diff --git a/fs/susfs_selinux_hide_default.c b/fs/susfs_selinux_hide_default.c
 new file mode 100644
-index 000000000000..f9398ce3203d
+index 000000000000..9a017adf7444
 --- /dev/null
 +++ b/fs/susfs_selinux_hide_default.c
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,99 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Equinox FinaSU Edition: arranca con "SELinux Hide" activo y oculta a las apps
@@ -10745,6 +10554,7 @@ index 000000000000..f9398ce3203d
 +static const char * const susfs_rom_sus_types[] = {
 +	"adbroot",
 +	"adbroot_exec",
++	"su",
 +};
 +
 +static void susfs_selinux_hide_default_fn(struct work_struct *work);
@@ -11909,38 +11719,8 @@ index bfcb9c790f23..abf47bca0fed 100644
  		remove_waiter(lock, waiter);
  	raw_spin_unlock_irq(&lock->wait_lock);
  
-diff --git a/kernel/reboot.c b/kernel/reboot.c
-index c1df842fb884..6e814b360cea 100644
---- a/kernel/reboot.c
-+++ b/kernel/reboot.c
-@@ -302,6 +302,9 @@ EXPORT_SYMBOL_GPL(kernel_power_off);
- 
- DEFINE_MUTEX(system_transition_mutex);
- 
-+#ifdef CONFIG_KSU_SUSFS
-+extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);
-+#endif
- /*
-  * Reboot system call: for obvious reasons only root may call it,
-  * and even root needs to set up some magic numbers in the registers
-@@ -317,6 +320,15 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
- 	char buffer[256];
- 	int ret = 0;
- 
-+#ifdef CONFIG_KSU_SUSFS
-+	ret = ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
-+	if (ret) {
-+		goto orig_flow;
-+	}
-+	return ret;
-+orig_flow:
-+#endif
-+
- 	/* We only trust the superuser with rebooting the system. */
- 	if (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))
- 		return -EPERM;
 diff --git a/kernel/sys.c b/kernel/sys.c
-index 1de01fab5788..d964dd24c60a 100644
+index 1de01fab5788..920613ee2586 100644
 --- a/kernel/sys.c
 +++ b/kernel/sys.c
 @@ -204,6 +204,10 @@ static int set_one_prio(struct task_struct *p, int niceval, int error)
@@ -11976,28 +11756,15 @@ index 1de01fab5788..d964dd24c60a 100644
  			user = find_user(uid);
  			if (!user)
  				goto out_unlock;	/* No processes for this user */
-@@ -632,6 +644,9 @@ SYSCALL_DEFINE1(setuid, uid_t, uid)
+@@ -632,7 +644,6 @@ SYSCALL_DEFINE1(setuid, uid_t, uid)
  	return __sys_setuid(uid);
  }
  
-+#ifdef CONFIG_KSU_SUSFS
-+extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
-+#endif
- 
+-
  /*
   * This function implements a generic ability to update ruid, euid,
-@@ -646,6 +661,10 @@ long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
- 	kuid_t kruid, keuid, ksuid;
- 	bool ruid_new, euid_new, suid_new;
- 
-+#ifdef CONFIG_KSU_SUSFS
-+	(void)ksu_handle_setresuid(ruid, euid, suid);
-+#endif
-+
- 	kruid = make_kuid(ns, ruid);
- 	keuid = make_kuid(ns, euid);
- 	ksuid = make_kuid(ns, suid);
-@@ -1271,12 +1290,21 @@ static int override_release(char __user *release, size_t len)
+  * and suid.  This allows you to implement the 4.4 compatible seteuid().
+@@ -1271,12 +1282,21 @@ static int override_release(char __user *release, size_t len)
  	return ret;
  }
  
@@ -15145,6 +14912,23 @@ index 0de693565963..b61f06f0b1d3 100644
  
  	/* Model sending data and receiving ACKs as separate pipeline phases
  	 * for a window. Usually the ACK phase is longer, but with ACK
+diff --git a/scripts/link-vmlinux.sh b/scripts/link-vmlinux.sh
+index 62d3f6653cdb..8c0f74dd5851 100755
+--- a/scripts/link-vmlinux.sh
++++ b/scripts/link-vmlinux.sh
+@@ -233,6 +233,12 @@ gen_btf()
+ 
+ 	vmlinux_link ${1}
+ 
++	# with CFI every address-taken function also has a .cfi_jt symbol, which pahole
++	# takes for a second address and drops the function from the BTF as ambiguous
++	if [ -n "${CONFIG_CFI_CLANG}" ]; then
++		${OBJCOPY} --wildcard --strip-symbol='*.cfi_jt' ${1}
++	fi
++
+ 	info "BTF" ${2}
+ 	LLVM_OBJCOPY="${OBJCOPY}" ${PAHOLE} -J ${PAHOLE_FLAGS} ${1}
+ 
 diff --git a/scripts/nanairo/configs/rom-extras.config b/scripts/nanairo/configs/rom-extras.config
 new file mode 100644
 index 000000000000..25f688600016
