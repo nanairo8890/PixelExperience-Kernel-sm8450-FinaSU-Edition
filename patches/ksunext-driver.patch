@@ -1,8 +1,8 @@
 diff --git a/kernel/Kbuild b/kernel/Kbuild
-index c32fa7cd..13fede44 100644
+index 17febd06..c821fb2a 100644
 --- a/kernel/Kbuild
 +++ b/kernel/Kbuild
-@@ -56,6 +56,7 @@ kernelsu-objs += feature/adb_root.o
+@@ -59,6 +59,7 @@ kernelsu-objs += feature/adb_root.o
  
  kernelsu-objs += feature/selinux_hide.o
  kernelsu-objs += feature/shell_su_adb_only.o
@@ -119,35 +119,34 @@ index 88e22811..ba483575 100644
 +
  endmenu
 diff --git a/kernel/core/init.c b/kernel/core/init.c
-index 87a17ef0..cf53ce25 100644
+index 68e4c2da..aabb2d92 100644
 --- a/kernel/core/init.c
 +++ b/kernel/core/init.c
-@@ -27,6 +27,9 @@
- #include "feature/shell_su_adb_only.h"
+@@ -29,6 +29,9 @@
  #include "feature/sulog.h"
  #include "infra/symbol_resolver.h"
+ #include "preinit/preinit.h"
 +#ifdef CONFIG_KSU_SUSFS
 +#include <linux/susfs.h>
 +#endif
  
  #if defined(__x86_64__) && !defined(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER)
  #include <asm/cpufeature.h>
-@@ -140,6 +143,10 @@ int __init kernelsu_init(void)
+@@ -152,6 +155,9 @@ int __init kernelsu_init(void)
+ 		ksu_cred = NULL;
+ 		return ret;
  	}
- 
- 	ksu_init_symbol_resolver();
 +#ifdef CONFIG_KSU_SUSFS
 +	susfs_init();
 +#endif
-+
+ 
  	ksu_syscall_hook_init();
  
- 	// Block modules early, before vendor modules are loaded in second stage.
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index 459f99f9..57a91d32 100644
+index a2c3505b..20847fd6 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
-@@ -188,7 +188,13 @@ out:
+@@ -249,7 +249,13 @@ out:
  }
  
  static int my_setprocattr(const char *name, void *value, size_t size);
@@ -162,6 +161,31 @@ index 459f99f9..57a91d32 100644
  
  /*
   * get the security ID of a set of credentials
+@@ -478,8 +484,14 @@ call_orig:
+ #endif
+ }
+ 
++#ifdef CONFIG_KSU_SUSFS
++/* SUSFS wraps this one too */
++#define KSU_SELINUX_SETXATTR_SYMBOL "handle_selinux_inode_setxattr"
++#else
++#define KSU_SELINUX_SETXATTR_SYMBOL "selinux_inode_setxattr"
++#endif
+ static struct ksu_lsm_hook selinux_inode_setxattr_hook =
+-    KSU_LSM_HOOK_INIT(inode_setxattr, "selinux_inode_setxattr", my_inode_setxattr, 0);
++    KSU_LSM_HOOK_INIT(inode_setxattr, KSU_SELINUX_SETXATTR_SYMBOL, my_inode_setxattr, 0);
+ 
+ static int selinux_hide_init_setxattr()
+ {
+@@ -491,7 +503,7 @@ static int selinux_hide_init_setxattr()
+ 
+     inode_doinit_with_dentry_fn = ksu_resolve_symbol_for_functable_hook("inode_doinit_with_dentry");
+     // Set original before publishing callback to other CPUs
+-    selinux_inode_setxattr_hook.original = ksu_resolve_symbol_for_functable_hook("selinux_inode_setxattr");
++    selinux_inode_setxattr_hook.original = ksu_resolve_symbol_for_functable_hook(KSU_SELINUX_SETXATTR_SYMBOL);
+     if (!inode_doinit_with_dentry_fn || !selinux_inode_setxattr_hook.original)
+         return -ENOENT;
+     return 0;
 diff --git a/kernel/feature/susfs_compat.c b/kernel/feature/susfs_compat.c
 new file mode 100644
 index 00000000..5720f309
@@ -187,7 +211,7 @@ index 00000000..5720f309
 +}
 +#endif
 diff --git a/kernel/hook/setuid_hook.c b/kernel/hook/setuid_hook.c
-index 3cccc780..d9a8df37 100644
+index 7a660523..5d75b291 100644
 --- a/kernel/hook/setuid_hook.c
 +++ b/kernel/hook/setuid_hook.c
 @@ -21,6 +21,58 @@
@@ -249,8 +273,8 @@ index 3cccc780..d9a8df37 100644
  int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
  {
      // we rely on the fact that zygote always call setresuid(3) with same uids
-@@ -50,8 +102,22 @@ int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
-         ksu_clear_task_tracepoint_flag_if_needed(current);
+@@ -47,8 +99,22 @@ int ksu_handle_setresuid(uid_t old_uid, uid_t new_uid)
+         ksu_unmark_current();
      }
  
 +#ifdef CONFIG_KSU_SUSFS
@@ -273,7 +297,7 @@ index 3cccc780..d9a8df37 100644
      return 0;
  }
 diff --git a/kernel/manager/pkg_observer.c b/kernel/manager/pkg_observer.c
-index 670918fa..ea62d007 100644
+index 560363d7..937fb84b 100644
 --- a/kernel/manager/pkg_observer.c
 +++ b/kernel/manager/pkg_observer.c
 @@ -10,6 +10,9 @@
@@ -389,10 +413,10 @@ index 1a76dbd7..18274eb9 100644
 +}
 +#endif /* CONFIG_KSU_SUSFS */
 diff --git a/kernel/selinux/selinux.h b/kernel/selinux/selinux.h
-index 158f9455..ac8d78c0 100644
+index 3aa6a3f7..9353d7b0 100644
 --- a/kernel/selinux/selinux.h
 +++ b/kernel/selinux/selinux.h
-@@ -42,4 +42,17 @@ void escape_to_root_for_adb_root();
+@@ -68,4 +68,17 @@ static inline int ksu_selinux_superblock_init(void)
  
  extern u32 ksu_file_sid;
  
@@ -411,20 +435,20 @@ index 158f9455..ac8d78c0 100644
 +
  #endif
 diff --git a/kernel/supercall/dispatch.c b/kernel/supercall/dispatch.c
-index a8ed0101..c9b9a8bb 100644
+index 9f0bb005..d4745273 100644
 --- a/kernel/supercall/dispatch.c
 +++ b/kernel/supercall/dispatch.c
-@@ -22,6 +22,9 @@
- #include "sulog/event.h"
- #include "sulog/fd.h"
+@@ -28,6 +28,9 @@
  #include "supercall/supercall.h"
+ #include "infra/symbol_resolver.h"
+ #include "preinit/preinit.h"
 +#ifdef CONFIG_KSU_SUSFS
 +#include <linux/susfs.h>
 +#endif
  
  static int do_grant_root(void __user *arg)
  {
-@@ -132,6 +135,9 @@ static int do_report_event(void __user *arg)
+@@ -142,6 +145,9 @@ static int do_report_event(void __user *arg)
              } else {
                  pr_info("boot_complete triggered\n");
                  on_boot_completed();

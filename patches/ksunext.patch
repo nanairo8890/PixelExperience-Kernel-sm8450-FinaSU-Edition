@@ -6,14 +6,14 @@ index 000000000000..a3108a94673a
 @@ -0,0 +1,3 @@
 +[submodule "KernelSU"]
 +	path = KernelSU
-+	url = https://github.com/LyraVoid/FinaSU.git
++	url = https://github.com/KernelSU-Next/KernelSU-Next.git
 diff --git a/KernelSU b/KernelSU
 new file mode 160000
-index 000000000000..4c706b593866
+index 000000000000..11c5ff88ed5d
 --- /dev/null
 +++ b/KernelSU
 @@ -0,0 +1 @@
-+Subproject commit 4c706b5938665866ebe16944a481a7b91e3396af
++Subproject commit 11c5ff88ed5da6dde1ffef055335352a37c36ae6
 diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
 index 8371544c65f9..952055e96622 100644
 --- a/arch/arm64/Kconfig
