@@ -1,0 +1,1309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nanairo8890 <301115931+nanairo8890@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:06:05 -0300
+Subject: [PATCH 08/29] SUSFS v2.4.0
+
+---
+ block/ioprio.c                 |  12 +-
+ fs/susfs.c                     | 264 +++++++++++++++++++++++++++++----
+ include/linux/susfs.h          |  37 +++--
+ include/linux/susfs_def.h      |  13 --
+ kernel/sys.c                   |  12 +-
+ security/selinux/avc.c         |   2 +-
+ security/selinux/hooks.c       | 150 ++++++++++++++++++-
+ security/selinux/selinuxfs.c   | 104 ++++++++++++-
+ security/selinux/ss/services.c | 260 ++++++++++++++++++++++++++++++++
+ security/selinux/status.c      |  24 +++
+ 10 files changed, 803 insertions(+), 75 deletions(-)
+
+diff --git a/block/ioprio.c b/block/ioprio.c
+index d6ea7954a..17c22376d 100644
+--- a/block/ioprio.c
++++ b/block/ioprio.c
+@@ -98,9 +98,9 @@ int ioprio_check_cap(int ioprio)
+ 	return 0;
+ }
+ 
+-#ifdef CONFIG_KSU_SUSFS
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ extern bool susfs_is_priority_uid_filtered(uid_t uid);
+-#endif // #ifdef CONFIG_KSU_SUSFS
++#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 
+ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
+ {
+@@ -143,7 +143,7 @@ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
+ 			if (!who)
+ 				user = current_user();
+ 			else
+-#ifdef CONFIG_KSU_SUSFS
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 			{
+ 				if (current_uid().val >= 10000 && susfs_is_priority_uid_filtered(uid.val))
+ 					break;
+@@ -151,7 +151,7 @@ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
+ 			}
+ #else
+ 				user = find_user(uid);
+-#endif // #ifdef CONFIG_KSU_SUSFS
++#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 			if (!user)
+ 				break;
+ 
+@@ -243,7 +243,7 @@ SYSCALL_DEFINE2(ioprio_get, int, which, int, who)
+ 			if (!who)
+ 				user = current_user();
+ 			else
+-#ifdef CONFIG_KSU_SUSFS
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 			{
+ 				if (current_uid().val >= 10000 && susfs_is_priority_uid_filtered(uid.val))
+ 					break;
+@@ -251,7 +251,7 @@ SYSCALL_DEFINE2(ioprio_get, int, which, int, who)
+ 			}
+ #else
+ 				user = find_user(uid);
+-#endif // #ifdef CONFIG_KSU_SUSFS
++#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 			if (!user)
+ 				break;
+ 
+diff --git a/fs/susfs.c b/fs/susfs.c
+index 681efc352..6f809aa6a 100644
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -25,6 +25,7 @@
+ #include <linux/limits.h>
+ #include <linux/rcupdate.h>
+ #include <linux/string.h>
++#include <linux/hash.h>
+ #include <linux/susfs.h>
+ #include "fuse/fuse_i.h"
+ #include "mount.h"
+@@ -39,11 +40,140 @@ extern struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vf
+ DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
+ #define SUSFS_LOGI(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_info("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
+ #define SUSFS_LOGE(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_err("susfs:[%u][%d][%s]" fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
++#define SUSFS_LOGI_RL(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_info_ratelimited("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
++#define SUSFS_LOGE_RL(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_err_ratelimited("susfs:[%u][%d][%s]" fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
+ #else
+ #define SUSFS_LOGI(fmt, ...) 
+ #define SUSFS_LOGE(fmt, ...) 
+ #endif
+ 
++static DEFINE_MUTEX(susfs_mutex_lock_sus_type);
++static DEFINE_HASHTABLE(SUS_TYPE_HLIST, 10);
++
++struct st_susfs_sus_type_hlist {
++	struct hlist_node                       node;
++};
++
++int susfs_add_sus_type(const char *secctx, u32 type_value) {
++	struct st_susfs_sus_type_hlist *new_entry, *tmp_entry;
++	struct hlist_node *tmp_hlist_node;
++	int err = 0;
++
++	mutex_lock(&susfs_mutex_lock_sus_type);
++	hash_for_each_possible_safe(SUS_TYPE_HLIST, tmp_entry, tmp_hlist_node, node, type_value) {
++		SUSFS_LOGE("secctx '%s', type_value '%u', was added before already\n",
++			secctx, type_value);
++		err = -EINVAL;
++		goto unlock;
++	}
++
++	new_entry = kzalloc(sizeof(struct st_susfs_sus_type_hlist), GFP_KERNEL);
++	if (!new_entry) {
++		err = -ENOMEM;
++		goto unlock;
++	}
++
++	hash_add_rcu(SUS_TYPE_HLIST, &new_entry->node, type_value);
++	SUSFS_LOGI_RL("secctx '%s', type '%u', has been added to SUS_TYPE_HLIST\n",
++					secctx, type_value);
++unlock:
++	mutex_unlock(&susfs_mutex_lock_sus_type);
++	return err;
++}
++
++bool susfs_is_sus_type_rcu(u32 type_value) {
++	struct st_susfs_sus_type_hlist *entry = NULL;
++
++	hash_for_each_possible_rcu(SUS_TYPE_HLIST, entry, node, type_value) {
++		return true;
++	}
++	return false;
++}
++
++static DEFINE_MUTEX(susfs_mutex_lock_sus_avd_allowed_hlist);
++static DEFINE_HASHTABLE(SUS_AVD_ALLOWED_HLIST, 18);
++
++struct susfs_sus_av_rule {
++	struct hlist_node node;
++	u32 s_type;
++	u32 t_type;
++	u32 c_type;
++	u32 orig_avd_allowed;
++};
++
++static inline u32 susfs_av_rule_hash(u32 ssid, u32 tsid, u16 tclass)
++{
++	u32 h;
++
++	h = hash_32(ssid, 32);
++	h ^= rol32(hash_32(tsid, 32), 13);
++	h ^= rol32(hash_32((u32)tclass, 32), 19);
++
++	h += h << 13;
++	h ^= h >> 7;
++	h += h << 17;
++	h ^= h >> 5;
++
++	return h;
++}
++
++int susfs_add_sus_avd_allowed_by_type(u32 s_type, u32 t_type, u32 c_type, u32 orig_avd_allowed)
++{
++	struct susfs_sus_av_rule *entry, *tmp_entry;
++	struct hlist_node *tmp_hlist_node;
++	int err = 0;
++	u32 key;
++
++	mutex_lock(&susfs_mutex_lock_sus_avd_allowed_hlist);
++
++	entry = kzalloc(sizeof(*entry), GFP_ATOMIC);
++	if (!entry) {
++		err = -ENOMEM;
++		goto unlock;
++	}
++
++	key = susfs_av_rule_hash(s_type, t_type, c_type);
++	hash_for_each_possible_safe(SUS_AVD_ALLOWED_HLIST, tmp_entry, tmp_hlist_node, node, key) {
++		if (tmp_entry->s_type == s_type &&
++		    tmp_entry->t_type == t_type &&
++		    tmp_entry->c_type == c_type)
++		{
++			// Do not apply any new orig_avd_allowed for matched entry.
++			kfree(entry);
++			goto unlock;
++		}
++	}
++
++	entry->s_type = s_type;
++	entry->t_type = t_type;
++	entry->c_type = c_type;
++	entry->orig_avd_allowed = orig_avd_allowed;
++
++
++	hash_add_rcu(SUS_AVD_ALLOWED_HLIST, &entry->node, key);
++	SUSFS_LOGI_RL("av_rule '%u %u %u %u' has been added to SUS_AVD_ALLOWED_HLIST\n",
++				s_type, t_type, c_type, orig_avd_allowed);
++unlock:
++	mutex_unlock(&susfs_mutex_lock_sus_avd_allowed_hlist);
++	return err;
++}
++
++void susfs_spoof_avd_allowed_rcu(u32 s_type, u32 t_type, u32 c_type, u32 *avd_allowed)
++{
++	struct susfs_sus_av_rule *entry;
++	u32 key = susfs_av_rule_hash(s_type, t_type, c_type);
++
++	hash_for_each_possible_rcu(SUS_AVD_ALLOWED_HLIST, entry, node, key) {
++		if (entry->s_type == s_type &&
++		    entry->t_type == t_type &&
++		    entry->c_type == c_type)
++		{
++			*avd_allowed = entry->orig_avd_allowed;
++			return;
++		}
++	}
++}
++
+ /*
+  * Switches the selinux domain of the current process to the KernelSU one, so
+  * that the data paths of the apps can be accessed despite of the selinux
+@@ -52,7 +182,7 @@ DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
+  * susfs_restore_creds() afterwards.
+  * Returns the original credentials on success, NULL on failure.
+  */
+-static struct cred *susfs_switch_to_ksu_domain(void) {
++static __maybe_unused struct cred *susfs_switch_to_ksu_domain(void) {
+ 	struct cred *orig_cred = NULL;
+ 	struct cred *cred = NULL;
+ 
+@@ -86,7 +216,7 @@ static struct cred *susfs_switch_to_ksu_domain(void) {
+  * Restores the original credentials that were saved by
+  * susfs_switch_to_ksu_domain().
+  */
+-static void susfs_restore_creds(struct cred *orig_cred) {
++static __maybe_unused void susfs_restore_creds(struct cred *orig_cred) {
+ 	if (!orig_cred)
+ 		return;
+ 
+@@ -1245,6 +1375,19 @@ void susfs_add_sus_map(void __user **user_info) {
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+ 
+ /* priority uid filter */
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
++/*****************************************/
++/* getpriority uid filter (bitmap)       */
++/*****************************************/
++/* The uids that are hidden from the apps that abuse the getpriority syscall
++ * to find out the existing uids. Only the uids within the app uid range
++ * (10000 - 19999) are supported.
++ */
++#define SUSFS_PRIORITY_UID_FILTER_MIN_UID 10000
++#define SUSFS_PRIORITY_UID_FILTER_MAX_UID 19999
++#define SUSFS_PRIORITY_UID_FILTER_UID_NUM (SUSFS_PRIORITY_UID_FILTER_MAX_UID - SUSFS_PRIORITY_UID_FILTER_MIN_UID + 1)
++#define SUSFS_PRIORITY_UID_FILTER_BITMAP_LEN BITS_TO_LONGS(SUSFS_PRIORITY_UID_FILTER_UID_NUM)
++
+ struct susfs_priority_uid_filter_bitmap {
+ 	struct rcu_head			rcu;
+ 	unsigned long			bits[SUSFS_PRIORITY_UID_FILTER_BITMAP_LEN];
+@@ -1289,42 +1432,103 @@ static bool susfs_is_valid_app_name(const char *app_name) {
+ }
+ 
+ /*
+- * Resolves the uid of the given app package name with the owner uid of the
+- * data path of the app ('/data/data/<app_name>').
++ * Resolves the uid of the given app package name from /data/system/packages.list.
+  * Returns 0 on success, a negative errno on failure.
+  */
+ static int susfs_resolve_priority_app_uid(const char *app_name, uid_t *uid) {
+-	char app_path[512];
+-	struct path path;
+-	struct kstat st;
+-	int len;
+-	int ret;
++	struct file *fp;
++	char *buf = NULL;
++	char *line, *tmp, *p;
++	char *pkg_name, *uid_str;
++	loff_t pos = 0;
++	size_t size;
++	unsigned long val;
++	int ret = -ENOENT;
++
++	if (!app_name || !*app_name || !uid)
++		return -EINVAL;
+ 
+-	len = scnprintf(app_path, sizeof(app_path), "/data/data/%s", app_name);
+-	if (len < 0 || len >= sizeof(app_path)) {
+-		SUSFS_LOGE("the app name '%s' is too long\n", app_name);
++	if (!susfs_is_valid_app_name(app_name))
+ 		return -EINVAL;
+-	}
+ 
+-	ret = kern_path(app_path, LOOKUP_FOLLOW, &path);
+-	if (ret) {
+-		SUSFS_LOGE("failed to look up '%s': %d\n", app_path, ret);
++	fp = filp_open("/data/system/packages.list", O_RDONLY | O_NOATIME, 0);
++	if (IS_ERR(fp)) {
++		ret = PTR_ERR(fp);
++		SUSFS_LOGE("failed to open /data/system/packages.list: %d\n", ret);
+ 		return ret;
+ 	}
+ 
+-	ret = vfs_getattr(&path, &st, STATX_BASIC_STATS, 0);
+-	path_put(&path);
+-	if (ret) {
+-		SUSFS_LOGE("failed to get the attributes of '%s': %d\n", app_path, ret);
+-		return ret;
++	size = i_size_read(file_inode(fp));
++	if (size <= 0 || size > (4 * 1024 * 1024)) {
++		filp_close(fp, NULL);
++		return -EFBIG;
+ 	}
+ 
+-	*uid = from_kuid(&init_user_ns, st.uid);
+-	if (*uid < SUSFS_PRIORITY_UID_FILTER_MIN_UID ||
+-		*uid > SUSFS_PRIORITY_UID_FILTER_MAX_UID)
+-		return -EINVAL;
++	buf = vmalloc(size + 1);
++	if (!buf) {
++		filp_close(fp, NULL);
++		return -ENOMEM;
++	}
++	buf[size] = '\0';
+ 
+-	return 0;
++	ret = kernel_read(fp, buf, size, &pos);
++	filp_close(fp, NULL);
++	if (ret != (int)size) {
++		vfree(buf);
++		return -EIO;
++	}
++
++	line = buf;
++	while (line && *line) {
++		p = strchr(line, '\n');
++		if (p) {
++			*p = '\0';
++			tmp = p + 1;
++		} else {
++			tmp = NULL;
++		}
++
++		/* skip empty lines */
++		if (*line == '\0' || *line == '\r') {
++			line = tmp;
++			continue;
++		}
++
++		/* packages.list format: <package> <uid> <gid> ... */
++		pkg_name = strsep(&line, " \t");
++		if (!pkg_name || *pkg_name == '\0') {
++			line = tmp;
++			continue;
++		}
++
++		uid_str = strsep(&line, " \t");
++		if (!uid_str || *uid_str == '\0') {
++			line = tmp;
++			continue;
++		}
++
++		if (!strcmp(pkg_name, app_name)) {
++			if (kstrtoul(uid_str, 10, &val)) {
++				vfree(buf);
++				return -EINVAL;
++			}
++
++			*uid = (uid_t)val % 100000;
++
++			vfree(buf);
++
++			if (*uid < SUSFS_PRIORITY_UID_FILTER_MIN_UID ||
++			    *uid > SUSFS_PRIORITY_UID_FILTER_MAX_UID)
++				return -EINVAL;
++
++			return 0;
++		}
++
++		line = tmp;
++	}
++
++	vfree(buf);
++	return -ENOENT;
+ }
+ 
+ /*
+@@ -1444,7 +1648,7 @@ void susfs_set_priority_uid_filter(void __user **user_info) {
+ 
+ 	if (is_uid_filter_set_before)
+ 		SUSFS_LOGI("renewing the priority uid filter\n");
+-	err = susfs_parse_priority_app_names(info->app_strings, new_bitmap->bits, false);
++	err = susfs_parse_priority_app_names(info->app_strings, new_bitmap->bits, true);
+ 
+ 	susfs_restore_creds(orig_cred);
+ 	orig_cred = NULL;
+@@ -1600,6 +1804,7 @@ bool susfs_is_priority_uid_filtered(uid_t uid) {
+ 
+ 	return false;
+ }
++#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 
+ /* susfs avc log spoofing */
+ DEFINE_STATIC_KEY_FALSE(susfs_is_avc_log_spoofing_enabled);
+@@ -1707,6 +1912,11 @@ void susfs_get_enabled_features(void __user **user_info) {
+ 	if (info->err) goto out_copy_to_user;
+ 	buf_ptr = info->enabled_features + copied_size;
+ #endif
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
++	info->err = copy_config_to_buf("CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n", buf_ptr, &copied_size, SUSFS_ENABLED_FEATURES_SIZE);
++	if (info->err) goto out_copy_to_user;
++	buf_ptr = info->enabled_features + copied_size;
++#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 
+ 	info->err = 0;
+ out_copy_to_user:
+diff --git a/include/linux/susfs.h b/include/linux/susfs.h
+index 58128c796..ec6f93123 100644
+--- a/include/linux/susfs.h
++++ b/include/linux/susfs.h
+@@ -9,7 +9,7 @@
+ #include <linux/susfs_def.h>
+ #include <linux/statfs.h>
+ 
+-#define SUSFS_VERSION "v2.3.0"
++#define SUSFS_VERSION "v2.4.0"
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(5,0,0)
+ #define SUSFS_VARIANT "NON-GKI"
+ #else
+@@ -25,6 +25,7 @@
+ /********/
+ /* ENUM */
+ /********/
++#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+ enum UID_SCHEME {
+ 	UID_NON_APP_PROC = 0,
+ 	UID_ROOT_PROC_EXCEPT_SU_PROC,
+@@ -32,6 +33,7 @@ enum UID_SCHEME {
+ 	UID_UMOUNTED_APP_PROC,
+ 	UID_UMOUNTED_PROC,
+ };
++#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+ 
+ /**********/
+ /* STRUCT */
+@@ -48,7 +50,7 @@ struct st_susfs_sus_path_list {
+ 	struct st_susfs_sus_path                info;
+ 	char                                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
+ };
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ 
+ /* sus_mount */
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+@@ -102,7 +104,7 @@ struct st_susfs_sus_kstat_hlist {
+ 	bool                                    is_fuse;
+ 	struct st_susfs_sus_kstat               info;
+ };
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ 
+ /* spoof_uname */
+ #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+@@ -111,7 +113,7 @@ struct st_susfs_uname {
+ 	char                                    version[__NEW_UTS_LEN+1];
+ 	int                                     err;
+ };
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+ 
+ /* enable_log */
+ #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
+@@ -119,7 +121,7 @@ struct st_susfs_log {
+ 	bool                                    enabled;
+ 	int                                     err;
+ };
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
+ 
+ /* spoof_cmdline_or_bootconfig */
+ #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+@@ -127,7 +129,7 @@ struct st_susfs_spoof_cmdline_or_bootconfig {
+ 	char                                    fake_cmdline_or_bootconfig[SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE];
+ 	int                                     err;
+ };
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+ 
+ /* open_redirect */
+ #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+@@ -149,7 +151,7 @@ struct st_susfs_open_redirect_hlist {
+ 	struct st_susfs_open_redirect           info;
+ 	bool                                    reversed_lookup_only;
+ };
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+ 
+ /* sus_map */
+ #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+@@ -157,13 +159,16 @@ struct st_susfs_sus_map {
+ 	char                                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
+ 	int                                     err;
+ };
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+ 
+ /* getpriority uid filter */
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
++#define SUSFS_APP_STR_BUF_SIZE 65535
+ struct st_susfs_priority_uid_filter {
+ 	char                                    app_strings[SUSFS_APP_STR_BUF_SIZE];
+ 	int                                     err;
+ };
++#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 
+ /* avc log spoofing */
+ struct st_susfs_avc_log_spoofing {
+@@ -196,7 +201,7 @@ struct st_susfs_version {
+ #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ void susfs_add_sus_path(void __user **user_info);
+ void susfs_add_sus_path_loop(void __user **user_info);
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ 
+ /* sus_mount */
+ #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+@@ -207,37 +212,39 @@ void susfs_set_hide_sus_mnts_for_non_su_procs(void __user **user_info);
+ #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ void susfs_add_sus_kstat(void __user **user_info);
+ void susfs_update_sus_kstat(void __user **user_info);
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+ 
+ /* spoof_uname */
+ #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+ void susfs_set_uname(void __user **user_info);
+ void susfs_spoof_uname(struct new_utsname* tmp);
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+ 
+ /* enable_log */
+ #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
+ void susfs_enable_log(void __user **user_info);
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
+ 
+ /* spoof_cmdline_or_bootconfig */
+ #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+ void susfs_set_cmdline_or_bootconfig(void __user **user_info);
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+ 
+ /* open_redirect */
+ #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+ void susfs_add_open_redirect(void __user **user_info);
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+ 
+ /* sus_map */
+ #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+ void susfs_add_sus_map(void __user **user_info);
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+ 
+ /* getpriority uid filter */
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ void susfs_set_priority_uid_filter(void __user **user_info);
+ void susfs_parse_priority_app_strings(void);
++#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 
+ void susfs_set_avc_log_spoofing(void __user **user_info);
+ 
+diff --git a/include/linux/susfs_def.h b/include/linux/susfs_def.h
+index 432f596d6..588c1ed02 100644
+--- a/include/linux/susfs_def.h
++++ b/include/linux/susfs_def.h
+@@ -80,19 +80,6 @@
+ #define STATX_SUS_KSTAT 0x10000000U
+ #define STATX_SUS_KSTAT_FUSE 0x20000000U
+ 
+-/*****************************************/
+-/* getpriority uid filter (bitmap)       */
+-/*****************************************/
+-/* The uids that are hidden from the apps that abuse the getpriority syscall
+- * to find out the existing uids. Only the uids within the app uid range
+- * (10000 - 19999) are supported.
+- */
+-#define SUSFS_PRIORITY_UID_FILTER_MIN_UID 10000
+-#define SUSFS_PRIORITY_UID_FILTER_MAX_UID 19999
+-#define SUSFS_PRIORITY_UID_FILTER_UID_NUM (SUSFS_PRIORITY_UID_FILTER_MAX_UID - SUSFS_PRIORITY_UID_FILTER_MIN_UID + 1)
+-#define SUSFS_PRIORITY_UID_FILTER_BITMAP_LEN BITS_TO_LONGS(SUSFS_PRIORITY_UID_FILTER_UID_NUM)
+-#define SUSFS_APP_STR_BUF_SIZE 65535
+-
+ static inline bool susfs_starts_with(const char *str, const char *prefix) {
+     while (*prefix) {
+         if (*str++ != *prefix++)
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 310f93cb0..d964dd24c 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -204,9 +204,9 @@ static int set_one_prio(struct task_struct *p, int niceval, int error)
+ 	return error;
+ }
+ 
+-#ifdef CONFIG_KSU_SUSFS
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ extern bool susfs_is_priority_uid_filtered(uid_t uid);
+-#endif // #ifdef CONFIG_KSU_SUSFS
++#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 
+ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
+ {
+@@ -253,10 +253,10 @@ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
+ 		if (!who)
+ 			uid = cred->uid;
+ 		else if (!uid_eq(uid, cred->uid)) {
+-#ifdef CONFIG_KSU_SUSFS
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 			if (cred->uid.val >= 10000 && susfs_is_priority_uid_filtered(uid.val))
+ 				goto out_unlock;
+-#endif // #ifdef CONFIG_KSU_SUSFS
++#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 			user = find_user(uid);
+ 			if (!user)
+ 				goto out_unlock;	/* No processes for this user */
+@@ -325,10 +325,10 @@ SYSCALL_DEFINE2(getpriority, int, which, int, who)
+ 		if (!who)
+ 			uid = cred->uid;
+ 		else if (!uid_eq(uid, cred->uid)) {
+-#ifdef CONFIG_KSU_SUSFS
++#ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 			if (cred->uid.val >= 10000 && susfs_is_priority_uid_filtered(uid.val))
+ 				goto out_unlock;
+-#endif // #ifdef CONFIG_KSU_SUSFS
++#endif // #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ 			user = find_user(uid);
+ 			if (!user)
+ 				goto out_unlock;	/* No processes for this user */
+diff --git a/security/selinux/avc.c b/security/selinux/avc.c
+index 80d9b87ff..c0e72d6dd 100644
+--- a/security/selinux/avc.c
++++ b/security/selinux/avc.c
+@@ -51,7 +51,7 @@
+ extern u32 susfs_ksu_sid;
+ extern u32 susfs_priv_app_sid;
+ extern struct static_key_false susfs_is_avc_log_spoofing_enabled;
+-#endif
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 
+ struct avc_entry {
+ 	u32			ssid;
+diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
+index a80f34f24..3ccc2b5f1 100644
+--- a/security/selinux/hooks.c
++++ b/security/selinux/hooks.c
+@@ -107,7 +107,9 @@
+ struct selinux_state selinux_state;
+ #ifdef CONFIG_KSU_SUSFS
+ extern bool ksu_selinux_hide_running __read_mostly;
+-extern int my_setprocattr(const char *name, void *value, size_t size);
++extern int susfs_security_context_to_sid(struct selinux_state *state,
++			    const char *scontext, u32 scontext_len, u32 *sid,
++			    gfp_t gfp);
+ #endif // #ifdef CONFIG_KSU_SUSFS
+ 
+ /* SECMARK reference count */
+@@ -6587,12 +6589,156 @@ static int selinux_setprocattr(const char *name, void *value, size_t size)
+ }
+ 
+ #ifdef CONFIG_KSU_SUSFS
++static int susfs_selinux_setprocattr(const char *name, void *value, size_t size)
++{
++	struct task_security_struct *tsec;
++	struct cred *new;
++	u32 mysid = current_sid(), sid = 0, ptsid;
++	int error;
++	char *str = value;
++
++	/*
++	 * Basic control over ability to set these attributes at all.
++	 */
++	if (!strcmp(name, "exec"))
++		error = avc_has_perm(&selinux_state,
++				     mysid, mysid, SECCLASS_PROCESS,
++				     PROCESS__SETEXEC, NULL);
++	else if (!strcmp(name, "fscreate"))
++		error = avc_has_perm(&selinux_state,
++				     mysid, mysid, SECCLASS_PROCESS,
++				     PROCESS__SETFSCREATE, NULL);
++	else if (!strcmp(name, "keycreate"))
++		error = avc_has_perm(&selinux_state,
++				     mysid, mysid, SECCLASS_PROCESS,
++				     PROCESS__SETKEYCREATE, NULL);
++	else if (!strcmp(name, "sockcreate"))
++		error = avc_has_perm(&selinux_state,
++				     mysid, mysid, SECCLASS_PROCESS,
++				     PROCESS__SETSOCKCREATE, NULL);
++	else if (!strcmp(name, "current"))
++		error = avc_has_perm(&selinux_state,
++				     mysid, mysid, SECCLASS_PROCESS,
++				     PROCESS__SETCURRENT, NULL);
++	else
++		error = -EINVAL;
++	if (error)
++		return error;
++
++	/* Obtain a SID for the context, if one was specified. */
++	if (size && str[0] && str[0] != '\n') {
++		if (str[size-1] == '\n') {
++			str[size-1] = 0;
++			size--;
++		}
++		error = susfs_security_context_to_sid(&selinux_state, value, size,
++						&sid, GFP_KERNEL);
++		if (error == -EINVAL && !strcmp(name, "fscreate")) {
++			if (!has_cap_mac_admin(true)) {
++				struct audit_buffer *ab;
++				size_t audit_size;
++
++				/* We strip a nul only if it is at the end, otherwise the
++				 * context contains a nul and we should audit that */
++				if (str[size - 1] == '\0')
++					audit_size = size - 1;
++				else
++					audit_size = size;
++				ab = audit_log_start(audit_context(),
++						     GFP_ATOMIC,
++						     AUDIT_SELINUX_ERR);
++				if (!ab)
++					return error;
++				audit_log_format(ab, "op=fscreate invalid_context=");
++				audit_log_n_untrustedstring(ab, value, audit_size);
++				audit_log_end(ab);
++
++				return error;
++			}
++			error = security_context_to_sid_force(
++						      &selinux_state,
++						      value, size, &sid);
++		}
++		if (error)
++			return error;
++	}
++
++	new = prepare_creds();
++	if (!new)
++		return -ENOMEM;
++
++	/* Permission checking based on the specified context is
++	   performed during the actual operation (execve,
++	   open/mkdir/...), when we know the full context of the
++	   operation.  See selinux_bprm_creds_for_exec for the execve
++	   checks and may_create for the file creation checks. The
++	   operation will then fail if the context is not permitted. */
++	tsec = selinux_cred(new);
++	if (!strcmp(name, "exec")) {
++		tsec->exec_sid = sid;
++	} else if (!strcmp(name, "fscreate")) {
++		tsec->create_sid = sid;
++	} else if (!strcmp(name, "keycreate")) {
++		if (sid) {
++			error = avc_has_perm(&selinux_state, mysid, sid,
++					     SECCLASS_KEY, KEY__CREATE, NULL);
++			if (error)
++				goto abort_change;
++		}
++		tsec->keycreate_sid = sid;
++	} else if (!strcmp(name, "sockcreate")) {
++		tsec->sockcreate_sid = sid;
++	} else if (!strcmp(name, "current")) {
++		error = -EINVAL;
++		if (sid == 0)
++			goto abort_change;
++
++		/* Only allow single threaded processes to change context */
++		if (!current_is_single_threaded()) {
++			error = security_bounded_transition(&selinux_state,
++							    tsec->sid, sid);
++			if (error)
++				goto abort_change;
++		}
++
++		/* Check permissions for the transition. */
++		error = avc_has_perm(&selinux_state,
++				     tsec->sid, sid, SECCLASS_PROCESS,
++				     PROCESS__DYNTRANSITION, NULL);
++		if (error)
++			goto abort_change;
++
++		/* Check for ptracing, and update the task SID if ok.
++		   Otherwise, leave SID unchanged and fail. */
++		ptsid = ptrace_parent_sid();
++		if (ptsid != 0) {
++			error = avc_has_perm(&selinux_state,
++					     ptsid, sid, SECCLASS_PROCESS,
++					     PROCESS__PTRACE, NULL);
++			if (error)
++				goto abort_change;
++		}
++
++		tsec->sid = sid;
++	} else {
++		error = -EINVAL;
++		goto abort_change;
++	}
++
++	commit_creds(new);
++	return size;
++
++abort_change:
++	abort_creds(new);
++	return error;
++}
++
+ static int handle_selinux_setprocattr(const char *name, void *value, size_t size)
+ {
+ 	if ((likely(!strcmp(name, "current") &&
+ 				current_uid().val >= 10000 &&
+ 				ksu_selinux_hide_running)))
+-		return my_setprocattr(name, value, size);
++		return susfs_selinux_setprocattr(name, value, size);
+ 	return selinux_setprocattr(name, value, size);
+ }
+ #endif // #ifdef CONFIG_KSU_SUSFS
+diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
+index d0d3a4cfb..cc0f07146 100644
+--- a/security/selinux/selinuxfs.c
++++ b/security/selinux/selinuxfs.c
+@@ -48,8 +48,13 @@ extern struct static_key_false fake_status_initialize_key;
+ extern bool ksu_selinux_hide_running __read_mostly;
+ extern bool ksu_selinux_hide_enabled __read_mostly;
+ extern void initialize_fake_status(void);
+-extern ssize_t my_write_context(struct file *file, char *buf, size_t size);
+-extern ssize_t my_write_access(struct file *file, char *buf, size_t size);
++extern int susfs_security_context_str_to_sid(struct selinux_state *state,
++				const char *scontext, u32 *sid, gfp_t gfp);
++extern void susfs_security_compute_av_user(struct selinux_state *state,
++			      u32 ssid,
++			      u32 tsid,
++			      u16 tclass,
++			      struct av_decision *avd);
+ #endif // #ifdef CONFIG_KSU_SUSFS
+ 
+ enum sel_inos {
+@@ -737,9 +742,48 @@ static ssize_t sel_write_context(struct file *file, char *buf, size_t size)
+ }
+ 
+ #ifdef CONFIG_KSU_SUSFS
++extern int susfs_security_context_to_sid(struct selinux_state *state,
++			    const char *scontext, u32 scontext_len, u32 *sid,
++			    gfp_t gfp);
++static ssize_t susfs_sel_write_context(struct file *file, char *buf, size_t size)
++{
++	struct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
++	struct selinux_state *state = fsi->state;
++	char *canon = NULL;
++	u32 sid, len;
++	ssize_t length;
++
++	length = avc_has_perm(&selinux_state,
++			      current_sid(), SECINITSID_SECURITY,
++			      SECCLASS_SECURITY, SECURITY__CHECK_CONTEXT, NULL);
++	if (length)
++		goto out;
++
++	length = susfs_security_context_to_sid(state, buf, size, &sid, GFP_KERNEL);
++	if (length)
++		goto out;
++
++	length = security_sid_to_context(state, sid, &canon, &len);
++	if (length)
++		goto out;
++
++	length = -ERANGE;
++	if (len > SIMPLE_TRANSACTION_LIMIT) {
++		pr_err("SELinux: %s:  context size (%u) exceeds "
++			"payload max\n", __func__, len);
++		goto out;
++	}
++
++	memcpy(buf, canon, len);
++	length = len;
++out:
++	kfree(canon);
++	return length;
++}
++
+ static ssize_t handle_sel_write_context(struct file *file, char *buf, size_t size) {
+ 	if ((likely(current_uid().val >= 10000 && ksu_selinux_hide_running)))
+-		return my_write_context(file, buf, size);
++		return susfs_sel_write_context(file, buf, size);
+ 	return sel_write_context(file, buf, size);
+ }
+ #endif // #ifdef CONFIG_KSU_SUSFS
+@@ -999,12 +1043,62 @@ static ssize_t sel_write_access(struct file *file, char *buf, size_t size)
+ 	return length;
+ }
+ 
+-
+ #ifdef CONFIG_KSU_SUSFS
++static ssize_t susfs_sel_write_access(struct file *file, char *buf, size_t size)
++{
++	struct selinux_fs_info *fsi = file_inode(file)->i_sb->s_fs_info;
++	struct selinux_state *state = fsi->state;
++	char *scon = NULL, *tcon = NULL;
++	u32 ssid, tsid;
++	u16 tclass;
++	struct av_decision avd;
++	ssize_t length;
++
++	length = avc_has_perm(&selinux_state,
++			      current_sid(), SECINITSID_SECURITY,
++			      SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
++	if (length)
++		goto out;
++
++	length = -ENOMEM;
++	scon = kzalloc(size + 1, GFP_KERNEL);
++	if (!scon)
++		goto out;
++
++	length = -ENOMEM;
++	tcon = kzalloc(size + 1, GFP_KERNEL);
++	if (!tcon)
++		goto out;
++
++	length = -EINVAL;
++	if (sscanf(buf, "%s %s %hu", scon, tcon, &tclass) != 3)
++		goto out;
++
++	length = susfs_security_context_str_to_sid(state, scon, &ssid, GFP_KERNEL);
++	if (length)
++		goto out;
++
++	length = susfs_security_context_str_to_sid(state, tcon, &tsid, GFP_KERNEL);
++	if (length)
++		goto out;
++
++	susfs_security_compute_av_user(state, ssid, tsid, tclass, &avd);
++
++	length = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT,
++			  "%x %x %x %x %u %x",
++			  avd.allowed, 0xffffffff,
++			  avd.auditallow, avd.auditdeny,
++			  avd.seqno, avd.flags);
++out:
++	kfree(tcon);
++	kfree(scon);
++	return length;
++}
++
+ static ssize_t handle_sel_write_access(struct file *file, char *buf, size_t size)
+ {
+ 	if ((likely(current_uid().val >= 10000 && ksu_selinux_hide_running)))
+-		return my_write_access(file, buf, size);
++		return susfs_sel_write_access(file, buf, size);
+ 	return sel_write_access(file, buf, size);
+ }
+ #endif // #ifdef CONFIG_KSU_SUSFS
+diff --git a/security/selinux/ss/services.c b/security/selinux/ss/services.c
+index 55ec17833..7ce36cc02 100644
+--- a/security/selinux/ss/services.c
++++ b/security/selinux/ss/services.c
+@@ -68,6 +68,13 @@
+ 
+ #include <trace/hooks/selinux.h>
+ 
++#ifdef CONFIG_KSU_SUSFS
++extern bool susfs_is_current_ksu_domain(void);
++extern bool susfs_is_sus_type_rcu(u32 sid);
++extern void susfs_spoof_avd_allowed_rcu(u32 s_type, u32 t_type, u32 c_type, u32 *avd_allowed);
++extern struct selinux_state selinux_state;
++#endif // #ifdef CONFIG_KSU_SUSFS
++
+ struct convert_context_args {
+ 	struct selinux_state *state;
+ 	struct policydb *oldp;
+@@ -2234,11 +2241,22 @@ void selinux_policy_commit(struct selinux_state *state,
+ 			pr_info("SELinux: Enabling MLS support...\n");
+ 	}
+ 
++#ifdef CONFIG_KSU_SUSFS
++	if (susfs_is_current_ksu_domain()) {
++		if (oldpolicy) {
++			newpolicy->latest_granting = oldpolicy->latest_granting;
++			goto bypass_orig;
++		}
++	}
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 	/* Set latest granting seqno for new policy. */
+ 	if (oldpolicy)
+ 		newpolicy->latest_granting = oldpolicy->latest_granting + 1;
+ 	else
+ 		newpolicy->latest_granting = 1;
++#ifdef CONFIG_KSU_SUSFS
++bypass_orig:
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 	seqno = newpolicy->latest_granting;
+ 
+ 	/* Install the new policy. */
+@@ -3119,8 +3137,17 @@ int security_set_bools(struct selinux_state *state, u32 len, int *values)
+ 	/* Re-evaluate the conditional rules in the copy */
+ 	evaluate_cond_nodes(&newpolicy->policydb);
+ 
++#ifdef CONFIG_KSU_SUSFS
++	if (susfs_is_current_ksu_domain()) {
++		newpolicy->latest_granting = oldpolicy->latest_granting;
++		goto bypass_orig;
++	}
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 	/* Set latest granting seqno for new policy */
+ 	newpolicy->latest_granting = oldpolicy->latest_granting + 1;
++#ifdef CONFIG_KSU_SUSFS
++bypass_orig:
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 	seqno = newpolicy->latest_granting;
+ 
+ 	/* Install the new policy */
+@@ -4012,3 +4039,236 @@ int security_read_policy(struct selinux_state *state,
+ 	return 0;
+ 
+ }
++
++#ifdef CONFIG_KSU_SUSFS
++static int susfs_string_to_context_struct(struct policydb *pol,
++				    struct sidtab *sidtabp,
++				    char *scontext,
++				    struct context *ctx,
++				    u32 def_sid)
++{
++	struct role_datum *role;
++	struct type_datum *typdatum;
++	struct user_datum *usrdatum;
++	char *scontextp, *p, oldc;
++	int rc = 0;
++
++	context_init(ctx);
++
++	/* Parse the security context. */
++
++	rc = -EINVAL;
++	scontextp = scontext;
++
++	/* Extract the user. */
++	p = scontextp;
++	while (*p && *p != ':')
++		p++;
++
++	if (*p == 0)
++		goto out;
++
++	*p++ = 0;
++
++	usrdatum = symtab_search(&pol->p_users, scontextp);
++	if (!usrdatum)
++		goto out;
++
++	ctx->user = usrdatum->value;
++
++	/* Extract role. */
++	scontextp = p;
++	while (*p && *p != ':')
++		p++;
++
++	if (*p == 0)
++		goto out;
++
++	*p++ = 0;
++
++	role = symtab_search(&pol->p_roles, scontextp);
++	if (!role)
++		goto out;
++	ctx->role = role->value;
++
++	/* Extract type. */
++	scontextp = p;
++	while (*p && *p != ':')
++		p++;
++	oldc = *p;
++	*p++ = 0;
++
++	typdatum = symtab_search(&pol->p_types, scontextp);
++
++	if (typdatum && !typdatum->attribute) {
++		if (likely(susfs_is_sus_type_rcu(typdatum->value)))
++			goto out;
++		goto orig_flow;
++	}
++
++	goto out;
++
++orig_flow:
++	ctx->type = typdatum->value;
++
++	rc = mls_context_to_sid(pol, oldc, p, ctx, sidtabp, def_sid);
++	if (rc)
++		goto out;
++
++	/* Check the validity of the new context. */
++	rc = -EINVAL;
++	if (!policydb_context_isvalid(pol, ctx))
++		goto out;
++	rc = 0;
++out:
++	if (rc)
++		context_destroy(ctx);
++	return rc;
++}
++
++static int susfs_security_context_to_sid_core(struct selinux_state *state,
++					const char *scontext, u32 scontext_len,
++					u32 *sid, u32 def_sid, gfp_t gfp_flags,
++					int force)
++{
++	struct selinux_policy *policy;
++	struct policydb *policydb;
++	struct sidtab *sidtab;
++	char *scontext2, *str = NULL;
++	struct context context;
++	int rc = 0;
++
++	/* An empty security context is never valid. */
++	if (!scontext_len)
++		return -EINVAL;
++
++	/* Copy the string to allow changes and ensure a NUL terminator */
++	scontext2 = kmemdup_nul(scontext, scontext_len, gfp_flags);
++	if (!scontext2)
++		return -ENOMEM;
++
++	if (!selinux_initialized(state)) {
++		int i;
++
++		for (i = 1; i < SECINITSID_NUM; i++) {
++			const char *s = initial_sid_to_string[i];
++
++			if (s && !strcmp(s, scontext2)) {
++				*sid = i;
++				goto out;
++			}
++		}
++		*sid = SECINITSID_KERNEL;
++		goto out;
++	}
++	*sid = SECSID_NULL;
++
++	if (force) {
++		/* Save another copy for storing in uninterpreted form */
++		rc = -ENOMEM;
++		str = kstrdup(scontext2, gfp_flags);
++		if (!str)
++			goto out;
++	}
++retry:
++	rcu_read_lock();
++	policy = rcu_dereference(state->policy);
++	policydb = &policy->policydb;
++	sidtab = policy->sidtab;
++	rc = susfs_string_to_context_struct(policydb, sidtab, scontext2,
++				      &context, def_sid);
++	if (rc == -EINVAL && force) {
++		context.str = str;
++		context.len = strlen(str) + 1;
++		str = NULL;
++	} else if (rc)
++		goto out_unlock;
++	rc = sidtab_context_to_sid(sidtab, &context, sid);
++	if (rc == -ESTALE) {
++		rcu_read_unlock();
++		if (context.str) {
++			str = context.str;
++			context.str = NULL;
++		}
++		context_destroy(&context);
++		goto retry;
++	}
++	context_destroy(&context);
++out_unlock:
++	rcu_read_unlock();
++out:
++	kfree(scontext2);
++	kfree(str);
++	return rc;
++}
++
++int susfs_security_context_to_sid(struct selinux_state *state,
++			    const char *scontext, u32 scontext_len, u32 *sid,
++			    gfp_t gfp)
++{
++	return susfs_security_context_to_sid_core(state, scontext, scontext_len,
++					    sid, SECSID_NULL, gfp, 0);
++}
++
++int susfs_security_context_str_to_sid(struct selinux_state *state,
++				const char *scontext, u32 *sid, gfp_t gfp)
++{
++	return susfs_security_context_to_sid(state, scontext, strlen(scontext),
++				       sid, gfp);
++}
++
++void susfs_security_compute_av_user(struct selinux_state *state,
++			      u32 ssid,
++			      u32 tsid,
++			      u16 tclass,
++			      struct av_decision *avd)
++{
++	struct selinux_policy *policy;
++	struct policydb *policydb;
++	struct sidtab *sidtab;
++	struct context *scontext = NULL, *tcontext = NULL;
++
++	rcu_read_lock();
++	policy = rcu_dereference(state->policy);
++	avd_init(policy, avd);
++	if (!selinux_initialized(state))
++		goto allow;
++
++	policydb = &policy->policydb;
++	sidtab = policy->sidtab;
++
++	scontext = sidtab_search(sidtab, ssid);
++	if (!scontext) {
++		pr_err("SELinux: %s:  unrecognized SID %d\n",
++		       __func__, ssid);
++		goto out;
++	}
++
++	/* permissive domain? */
++	if (ebitmap_get_bit(&policydb->permissive_map, scontext->type))
++		avd->flags |= AVD_FLAGS_PERMISSIVE;
++
++	tcontext = sidtab_search(sidtab, tsid);
++	if (!tcontext) {
++		pr_err("SELinux: %s:  unrecognized SID %d\n",
++		       __func__, tsid);
++		goto out;
++	}
++
++	if (unlikely(!tclass)) {
++		if (policydb->allow_unknown)
++			goto allow;
++		goto out;
++	}
++
++	context_struct_compute_av(policydb, scontext, tcontext, tclass, avd,
++				  NULL);
++	susfs_spoof_avd_allowed_rcu(scontext->type, tcontext->type, tclass, &avd->allowed);
++ out:
++	rcu_read_unlock();
++	return;
++allow:
++	avd->allowed = 0xffffffff;
++	goto out;
++}
++#endif // #ifdef CONFIG_KSU_SUSFS
+diff --git a/security/selinux/status.c b/security/selinux/status.c
+index 4bc8f8099..eb27150ba 100644
+--- a/security/selinux/status.c
++++ b/security/selinux/status.c
+@@ -13,6 +13,10 @@
+ #include "avc.h"
+ #include "security.h"
+ 
++#ifdef CONFIG_KSU_SUSFS
++extern bool susfs_is_current_ksu_domain(void);
++#endif // #ifdef CONFIG_KSU_SUSFS
++
+ /*
+  * The selinux_status_page shall be exposed to userspace applications
+  * using mmap interface on /selinux/status.
+@@ -85,6 +89,15 @@ void selinux_status_update_setenforce(struct selinux_state *state,
+ 	if (state->status_page) {
+ 		status = page_address(state->status_page);
+ 
++#ifdef CONFIG_KSU_SUSFS
++		if (susfs_is_current_ksu_domain()) {
++			smp_wmb();
++			status->enforcing = enforcing;
++			smp_wmb();
++			mutex_unlock(&state->status_lock);
++			return;
++		}
++#endif // #ifdef CONFIG_KSU_SUSFS
+ 		status->sequence++;
+ 		smp_wmb();
+ 
+@@ -111,6 +124,17 @@ void selinux_status_update_policyload(struct selinux_state *state,
+ 	if (state->status_page) {
+ 		status = page_address(state->status_page);
+ 
++#ifdef CONFIG_KSU_SUSFS
++		if (susfs_is_current_ksu_domain()) {
++			smp_wmb();
++			status->policyload = seqno;
++			status->deny_unknown = !security_get_allow_unknown(state);
++			smp_wmb();
++			mutex_unlock(&state->status_lock);
++			return;
++		}
++#endif // #ifdef CONFIG_KSU_SUSFS
++
+ 		status->sequence++;
+ 		smp_wmb();
+ 
+-- 
+2.56.0
+

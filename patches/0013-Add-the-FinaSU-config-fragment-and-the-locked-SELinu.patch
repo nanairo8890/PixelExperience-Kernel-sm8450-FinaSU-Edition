@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Nanairo8890 <301115931+nanairo8890@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 13:06:33 -0300
+Subject: [PATCH 13/29] Add the FinaSU config fragment and the locked SELinux
+ fragment (test build)
+
+---
+ scripts/nanairo/configs/rom-finasu.config     | 21 +++++++++++++++++++
+ scripts/nanairo/configs/selinux-locked.config |  3 +++
+ 2 files changed, 24 insertions(+)
+ create mode 100644 scripts/nanairo/configs/rom-finasu.config
+ create mode 100644 scripts/nanairo/configs/selinux-locked.config
+
+diff --git a/scripts/nanairo/configs/rom-finasu.config b/scripts/nanairo/configs/rom-finasu.config
+new file mode 100644
+index 000000000..09c80e8ac
+--- /dev/null
++++ b/scripts/nanairo/configs/rom-finasu.config
+@@ -0,0 +1,21 @@
++# FinaSU + SUSFS v2.4.0 + NoMount on the android12-5.10-2025-05_r6 GKI (5.10.236) used by the PixelExperience mondrian ROM.
++# Test build. On top of gki_defconfig.
++CONFIG_KSU=y
++# CONFIG_KSU_DEBUG is not set
++# CONFIG_KSU_DISABLE_MANAGER is not set
++CONFIG_KSU_DYNAMIC_MANAGER=y
++# CONFIG_KSU_DISABLE_POLICY is not set
++CONFIG_KSU_SUSFS=y
++CONFIG_KSU_SUSFS_SUS_PATH=y
++CONFIG_KSU_SUSFS_SUS_MOUNT=y
++CONFIG_KSU_SUSFS_SUS_KSTAT=y
++CONFIG_KSU_SUSFS_SUS_MAP=y
++CONFIG_KSU_SUSFS_SPOOF_UNAME=y
++CONFIG_KSU_SUSFS_ENABLE_LOG=y
++CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
++CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
++CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
++CONFIG_NOMOUNT=y
++CONFIG_SYSVIPC=y
++CONFIG_LOCALVERSION="-Nanairo-FinaSU"
++# CONFIG_LOCALVERSION_AUTO is not set
+diff --git a/scripts/nanairo/configs/selinux-locked.config b/scripts/nanairo/configs/selinux-locked.config
+new file mode 100644
+index 000000000..0b181cbc0
+--- /dev/null
++++ b/scripts/nanairo/configs/selinux-locked.config
+@@ -0,0 +1,3 @@
++# SELinux always enforcing: no setenforce 0, no selinux=0 / enforcing=0 on the command line
++# CONFIG_SECURITY_SELINUX_DEVELOP is not set
++# CONFIG_SECURITY_SELINUX_BOOTPARAM is not set
+-- 
+2.56.0
+
