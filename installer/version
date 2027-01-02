@@ -1,6 +1,6 @@
 FinaSU LKM Kernel for PixelExperience Reborn (mondrian) by Nanairo8890 - TEST BUILD
 Kernel: 5.10.236-android12-9-Nanairo-FinaSU-LKM
 ROM: PixelExperience Reborn v1.0 (20261230)
-Root: FinaSU v2.3.0 (33493) by LyraVoid, as a module in the ramdisk; app: FinaSU v2.3.0
+Root: FinaSU v2.3.1 (33499) by LyraVoid, as a module in the ramdisk; app: FinaSU v2.3.1
 NoMount by maxsteeel comes with FinaSU; SUSFS v2.4.0 is a separate module
 Image SHA256: 1ca0bed34cdb2a1c152bb2ac0b5b16f1549280ea0bbb52d0dbe69d5f3f8cd7ec
