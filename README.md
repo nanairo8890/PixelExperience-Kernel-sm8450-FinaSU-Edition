@@ -2,7 +2,7 @@
 
 POCO F5 Pro / Redmi K60, Linux 5.10.236 GKI, for PixelExperience Reborn v1.0 (20261230)
 
-- FinaSU v2.3.0 (33493), built in
+- FinaSU v2.3.1 (33499), built in
 - SUSFS v2.4.0 (up to `fecbf96`) and NoMount v2.4.1
 
 **Verified**
@@ -14,10 +14,10 @@ POCO F5 Pro / Redmi K60, Linux 5.10.236 GKI, for PixelExperience Reborn v1.0 (20
 **Install**
 - Back up your boot partition first
 - Flash the zip from recovery or a kernel flasher; `-checkonly` only checks your ROM and flashes nothing
-- Manager: https://github.com/LyraVoid/FinaSU/releases/tag/v2.3.0
+- Manager: https://github.com/LyraVoid/FinaSU/releases/tag/v2.3.1
 
 ## Source
 
 Base: Google android12-5.10 common kernel, commit `fb24cf99ad97` (tag line android12-5.10-2025-05_r6)
-Apply `patches/` in order with `git am`, then check out the `KernelSU` submodule at `34e9932bf49b947e40475aea4b28d512b0a89777`
+Apply `patches/` in order with `git am`, then check out the `KernelSU` submodule at `2348cf05ca9460cb7f071621d6f65f17b16510eb`
 `build.sh` is the build script that was used (GPL-2.0)
